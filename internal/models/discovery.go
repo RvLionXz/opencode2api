@@ -111,6 +111,28 @@ type Cost struct {
 	CacheWrite *float64 `json:"cache_write,omitempty"`
 }
 
+// withPDFInput advertises PDF input for models that already take images. The
+// upstream /inference lane accepts PDF file parts (proven by reading several
+// PDFs through it), but the catalog only lists "text" and "image". Without
+// "pdf" an agent harness refuses to attach a PDF before any request is sent.
+func withPDFInput(input []string) []string {
+	out := make([]string, len(input), len(input)+1)
+	copy(out, input)
+	hasImage, hasPDF := false, false
+	for _, modality := range out {
+		switch strings.ToLower(modality) {
+		case "image":
+			hasImage = true
+		case "pdf":
+			hasPDF = true
+		}
+	}
+	if hasImage && !hasPDF {
+		out = append(out, "pdf")
+	}
+	return out
+}
+
 func (m *capabilityModel) metadata() Metadata {
 	md := Metadata{
 		Reasoning:        m.Reasoning,
@@ -118,7 +140,7 @@ func (m *capabilityModel) metadata() Metadata {
 		StructuredOutput: m.StructuredOutput,
 	}
 	if m.Modalities != nil {
-		md.InputModalities = m.Modalities.Input
+		md.InputModalities = withPDFInput(m.Modalities.Input)
 		md.OutputModalities = m.Modalities.Output
 	}
 	if m.Limit != nil {

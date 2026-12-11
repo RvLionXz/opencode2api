@@ -39,7 +39,7 @@ import (
 	"opencode2api/internal/warp"
 )
 
-const maxRequestBody = 32 << 20
+const maxRequestBody = 64 << 20
 
 // anonymousZenKey is the shared credential the anonymous free tier sends as
 // its API key.
@@ -382,7 +382,7 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				return
 			}
 			if errors.Is(err, errWARPUnavailable) {
-				wire.WriteError(w, external, http.StatusServiceUnavailable, warpUnavailableMessage, "warp_unavailable", ids.Request)
+				writeWARPUnavailable(w, external, err, ids.Request)
 				return
 			}
 			// An exhausted request budget is a timeout, not a bad gateway: the
@@ -597,7 +597,7 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body 
 			return
 		}
 		if errors.Is(err, errWARPUnavailable) {
-			wire.WriteError(w, wire.SystemOne, http.StatusServiceUnavailable, warpUnavailableMessage, "warp_unavailable", ids.Request)
+			writeWARPUnavailable(w, wire.SystemOne, err, ids.Request)
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {

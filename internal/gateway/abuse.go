@@ -153,12 +153,45 @@ func isDeterministicClientResponse(status int, body []byte) bool {
 		return false
 	}
 	text := strings.ToLower(string(body))
+	// A file-part rejection depends on the upstream node an exit lands on, so
+	// it must not stop the scan; see isFilePartRejectionBody.
+	if isFilePartRejectionBody(body) {
+		return false
+	}
 	for _, marker := range deterministicMarkers {
 		if strings.Contains(text, marker) {
 			return true
 		}
 	}
 	return false
+}
+
+// isFilePartRejectionBody reports whether an upstream error says this node
+// cannot accept a file part in the request. A file-part rejection depends on
+// the node an exit lands on: some nodes render the attachment, some answer
+// "file content parts are not supported". The upstream sometimes words the same
+// refusal generically (an "internal MaaS component" rejects the body/format)
+// instead of naming the file part. Either way it is node specific, not a
+// request-level or lane-level failure, so the scan must keep walking exits.
+func isFilePartRejectionBody(body []byte) bool {
+	text := strings.ToLower(string(body))
+	return strings.Contains(text, "file content parts are not supported") ||
+		strings.Contains(text, "internal maas component")
+}
+
+// isFilePartRejection classifies a response as a node-specific file-part
+// rejection without consuming its body. A node refusal is not this lane's or
+// this exit's fault, so callers must not cool the exit or count it toward the
+// lane breaker; doing so stops the scan before an exit that accepts the file
+// is reached.
+func isFilePartRejection(resp *http.Response) bool {
+	if resp == nil || resp.Body == nil {
+		return false
+	}
+	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	return isFilePartRejectionBody(peekResponseBody(resp))
 }
 
 // replayBody returns a body that yields prefix and then the rest of original.

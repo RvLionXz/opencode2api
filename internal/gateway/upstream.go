@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -154,9 +155,37 @@ func debugKeyOverrideFrom(ctx context.Context) (DebugKeyOverride, bool) {
 // buffered (up to 1 MiB) so it can be read again. Debug key overrides skip the
 // replay so the Playground sees the selected key's own answer.
 func (g *Gateway) doUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs) (*http.Response, models.Route, error) {
+	bodies = trimPDFFileParts(bodies, maxPDFFileParts)
+	bodies = rewriteImageFileParts(bodies)
 	resp, effectiveRoute, attempts, err := g.doUpstreamTiers(ctx, route, bodies, ids, 0)
 	if _, selected := debugKeyOverrideFrom(ctx); selected || effectiveRoute.Tier == config.TierGo && g.cfg.GoSubscription != nil {
 		return resp, effectiveRoute, err
+	}
+	if route.Anonymous {
+		resp, effectiveRoute, attempts, err = g.retryAnonymousWhenExhausted(ctx, route, bodies, ids, resp, effectiveRoute, attempts, err)
+	}
+	// A request may carry at most 100 PDF pages in total. When several PDF
+	// attachments accumulate across turns (for example reading a long document
+	// in chunks), the newest chunk plus the older ones exceeds that cap and the
+	// upstream rejects the whole request. Retry keeping only the newest PDF part
+	// so the current chunk still reaches the model; the older pages were already
+	// summarised in earlier turns.
+	if resp != nil && resp.StatusCode == http.StatusBadRequest && pdfPartCount(bodies) > 1 {
+		if isPDFPageLimit(peekResponseBody(resp)) {
+			trimmed := trimPDFFileParts(bodies, 1)
+			retryResp, retryRoute, _, retryErr := g.doUpstreamTiers(ctx, effectiveRoute, trimmed, ids, attempts)
+			if route.Anonymous {
+				retryResp, retryRoute, _, retryErr = g.retryAnonymousWhenExhausted(ctx, route, trimmed, ids, retryResp, retryRoute, attempts, retryErr)
+			}
+			if retryErr == nil && retryResp != nil {
+				httpx.DrainAndClose(resp.Body)
+				g.logger.Info("retrying upstream keeping only the newest PDF part", "component", "upstream", "event", "pdf_page_limit_retry", "request_id", ids.Request, "model", route.ID)
+				return retryResp, retryRoute, nil
+			}
+			if retryResp != nil {
+				httpx.DrainAndClose(retryResp.Body)
+			}
+		}
 	}
 	if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
 		return resp, effectiveRoute, err
@@ -186,6 +215,19 @@ func (g *Gateway) doUpstream(ctx context.Context, route models.Route, bodies map
 			snippet = snippet[:240]
 		}
 		g.logger.Info("upstream error returned or retried", "component", "upstream", "event", "upstream_error_body", "request_id", ids.Request, "model", route.ID, "status", resp.StatusCode, "snippet", snippet)
+	}
+	if isFilePartRejectionBody(errBody) {
+		// Every exit this pass reached refused the file part. That is a
+		// node/window property, not a bad attachment: the same PDF is served
+		// natively by the pool moments later (verified against real sessions,
+		// where the model reads the attached module directly, with no disk read
+		// and no complaint). Do NOT strip the file and answer without it — that
+		// is exactly what made the model believe the attachment was never sent
+		// and go hunting for the path. Return the upstream error unchanged so
+		// the client can retry into a window that accepts the file, keeping the
+		// PDF native instead of silently dropping it.
+		g.logger.Warn("file part rejected by every exit this pass; returning upstream error without dropping the attachment", "component", "upstream", "event", "file_part_rejected_native", "request_id", ids.Request, "model", route.ID, "tier", effectiveRoute.Tier, "attempt_offset", attempts)
+		return resp, effectiveRoute, nil
 	}
 	if !isStaleReasoningReference(errBody) {
 		return resp, effectiveRoute, nil
@@ -288,6 +330,500 @@ func stripStaleReasoningInputs(route models.Route, bodies map[config.Tier][]byte
 		changed = true
 	}
 	return out, changed
+}
+
+// maxPDFFileParts is the most PDF attachments the /inference gate accepts in a
+// single request (it answers "Too many PDFs in request: 4 > 3" above that). A
+// session that read more PDFs keeps working because the oldest parts are
+// dropped before the request leaves the gateway.
+const maxPDFFileParts = 3
+
+// trimPDFFileParts drops the oldest PDF file parts above keep from every tier
+// body. Bodies are already encoded per protocol (Chat, Responses, Anthropic),
+// so the walk is shape-agnostic: an object typed file, input_file or document
+// that mentions "pdf" in its own fields counts as a PDF part.
+//
+// ponytail: keeps the last keep parts in each array instead of ordering parts
+// globally; clients put every attachment in one content array, so the two are
+// the same here. Revisit only if a client spreads PDFs across arrays and the
+// order between them matters.
+func trimPDFFileParts(bodies map[config.Tier][]byte, keep int) map[config.Tier][]byte {
+	out := make(map[config.Tier][]byte, len(bodies))
+	for tier, body := range bodies {
+		if len(body) == 0 {
+			out[tier] = body
+			continue
+		}
+		var payload any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			out[tier] = body
+			continue
+		}
+		if !trimPDFNode(payload, keep) {
+			out[tier] = body
+			continue
+		}
+		encoded, err := jsonutil.Marshal(payload)
+		if err != nil {
+			out[tier] = body
+			continue
+		}
+		out[tier] = encoded
+	}
+	return out
+}
+
+func trimPDFNode(node any, keep int) bool {
+	switch value := node.(type) {
+	case map[string]any:
+		changed := false
+		for key, child := range value {
+			if list, ok := child.([]any); ok {
+				filtered, trimmed := trimPDFList(list, keep)
+				if trimmed {
+					value[key] = filtered
+					child = filtered
+					changed = true
+				}
+			}
+			if trimPDFNode(child, keep) {
+				changed = true
+			}
+		}
+		return changed
+	case []any:
+		changed := false
+		for _, child := range value {
+			if trimPDFNode(child, keep) {
+				changed = true
+			}
+		}
+		return changed
+	}
+	return false
+}
+
+func trimPDFList(list []any, keep int) ([]any, bool) {
+	count := 0
+	for _, item := range list {
+		if isPDFPart(item) {
+			count++
+		}
+	}
+	if count <= keep {
+		return list, false
+	}
+	drop := count - keep
+	out := make([]any, 0, len(list))
+	for _, item := range list {
+		if drop > 0 && isPDFPart(item) {
+			drop--
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, true
+}
+
+func isPDFPart(item any) bool {
+	part, ok := item.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch jsonutil.StringAt(part, "type") {
+	case "file", "input_file", "document":
+	default:
+		return false
+	}
+	raw, err := json.Marshal(part)
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(bytes.ToLower(raw), []byte("pdf"))
+}
+
+// isPDFPageLimit reports whether the upstream rejected the request because the
+// PDFs in it render to more than its per-request page cap (100 pages total).
+func isPDFPageLimit(body []byte) bool {
+	text := strings.ToLower(string(body))
+	return strings.Contains(text, "exceeds the 100-page limit") ||
+		strings.Contains(text, "may carry at most 100") ||
+		(strings.Contains(text, "render to") && strings.Contains(text, "at most 100"))
+}
+
+// countPDFParts counts PDF file parts anywhere in a decoded chat payload.
+func countPDFParts(node any) int {
+	n := 0
+	switch value := node.(type) {
+	case map[string]any:
+		for _, child := range value {
+			n += countPDFParts(child)
+		}
+	case []any:
+		for _, item := range value {
+			if isPDFPart(item) {
+				n++
+			}
+			n += countPDFParts(item)
+		}
+	}
+	return n
+}
+
+// pdfPartCount returns the largest number of PDF file parts across the tier
+// bodies of one request (each tier carries its own copy of the conversation).
+func pdfPartCount(bodies map[config.Tier][]byte) int {
+	max := 0
+	for _, body := range bodies {
+		if len(body) == 0 {
+			continue
+		}
+		var payload any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			continue
+		}
+		if c := countPDFParts(payload); c > max {
+			max = c
+		}
+	}
+	return max
+}
+
+// anonymousExhaustedWaves and anonymousExhaustedPause bound how long one
+// request waits for the free tier's exits to leave their cooldown. The pool
+// empties in bursts: every exit can be flagged within a few seconds, and an
+// immediate retry then only sees "all exits cooling down". Waiting lets the
+// short-lived flags expire, so the client gets a slower answer instead of a
+// 429 it has to retry by hand.
+const (
+	// A free-tier 429 is usually a short-lived exit flag, not a real quota: a
+	// request that fails now succeeds minutes later on its own, and a 200 can
+	// exist in the same minute under a different exit. Pausing so the cooling
+	// exits recover before replaying turns a hard 429 the client must retry by
+	// hand into a slower answer. Bounded so a genuinely exhausted pool still
+	// fails quickly.
+	anonymousExhaustedWaves = 3
+	anonymousExhaustedPause = 8 * time.Second
+)
+
+// retryAnonymousWhenExhausted replays an anonymous request whose attempts all
+// ended in 429, pausing between waves so cooling exits can come back. It stops
+// at the first non-429 result, when the context ends, or after
+// anonymousExhaustedWaves waves.
+func (g *Gateway) retryAnonymousWhenExhausted(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, resp *http.Response, effective models.Route, attempts int, err error) (*http.Response, models.Route, int, error) {
+	if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests || ctx.Err() != nil {
+		return resp, effective, attempts, err
+	}
+	// The free tier ledges its quota on the session id it receives, not on the
+	// egress: once a conversation spends its bucket, every exit answers 429
+	// while the same request under a fresh id succeeds. Rotate the identity and
+	// replay immediately; only upstream affinity (prompt cache) is lost.
+	rotated := ids
+	rotated.Session = identity.CanonicalSessionID(identity.RandomID("retry", 16))
+	rotated.ChildSession = rotated.Session
+	httpx.DrainAndClose(resp.Body)
+	g.logger.Info("anonymous session quota exhausted, rotating identity", "component", "upstream", "event", "anonymous_identity_rotate", "request_id", ids.Request, "model", route.ID, "attempt_offset", attempts)
+	next, nextRoute, nextAttempts, nextErr := g.doUpstreamTiers(ctx, effective, bodies, rotated, attempts)
+	resp, effective, err = next, nextRoute, nextErr
+	attempts = nextAttempts
+	for wave := 1; wave <= anonymousExhaustedWaves; wave++ {
+		if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests || ctx.Err() != nil {
+			return resp, effective, attempts, err
+		}
+		select {
+		case <-ctx.Done():
+			return resp, effective, attempts, err
+		case <-time.After(anonymousExhaustedPause):
+		}
+		httpx.DrainAndClose(resp.Body)
+		g.logger.Info("anonymous exits exhausted, waiting for cooldown", "component", "upstream", "event", "anonymous_exhausted_wait", "request_id", ids.Request, "model", route.ID, "wave", wave, "attempt_offset", attempts)
+		next, nextRoute, nextAttempts, nextErr = g.doUpstreamTiers(ctx, effective, bodies, rotated, attempts)
+		resp, effective, err = next, nextRoute, nextErr
+		attempts = nextAttempts
+	}
+	return resp, effective, attempts, err
+}
+
+// maxRecentImages bounds how many image file parts are converted to image_url.
+// /inference rejects file content parts ("send the image as an image_url part"),
+// and OpenCode's read tool returns a screenshot as
+// {"type":"file","uri":"data:image/png;base64,..."}. A long session also holds
+// dozens of old screenshots in its tool results; converting all of them inlines
+// tens of megabytes and the upstream then takes longer than the 20s header
+// timeout to answer, which the retry loop stretches into minutes. Only the
+// newest images matter, so convert those and leave the rest as they were.
+const maxRecentImages = 4
+
+type imagePartRef struct {
+	list  []any
+	index int
+	part  map[string]any
+	url   string
+}
+
+func rewriteImageFileParts(bodies map[config.Tier][]byte) map[config.Tier][]byte {
+	out := make(map[config.Tier][]byte, len(bodies))
+	for tier, body := range bodies {
+		if len(body) == 0 {
+			out[tier] = body
+			continue
+		}
+		var payload any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			out[tier] = body
+			continue
+		}
+		var refs []imagePartRef
+		collectImageParts(payload, &refs)
+		changed := false
+		if len(refs) > 0 {
+			recent := refs
+			if len(recent) > maxRecentImages {
+				recent = recent[len(recent)-maxRecentImages:]
+			}
+			for _, ref := range recent {
+				kind := jsonutil.StringAt(ref.part, "type")
+				if kind == "input_file" || kind == "input_image" {
+					ref.list[ref.index] = map[string]any{"type": "input_image", "image_url": ref.url}
+				} else {
+					ref.list[ref.index] = map[string]any{"type": "image_url", "image_url": map[string]any{"url": ref.url}}
+				}
+			}
+			// Any older image left as a file part still carries its bytes, and the
+			// upstream rejects the whole request for that. Replace it with text so
+			// the newest images above remain the only inline ones.
+			for _, ref := range refs[:len(refs)-len(recent)] {
+				if strings.HasPrefix(jsonutil.StringAt(ref.part, "type"), "input_") {
+					ref.list[ref.index] = map[string]any{"type": "input_text", "text": "[gambar lama tidak dikirim]"}
+				} else {
+					ref.list[ref.index] = map[string]any{"type": "text", "text": "[gambar lama tidak dikirim]"}
+				}
+			}
+			changed = true
+		}
+		if dropOldFileParts(payload) {
+			changed = true
+		}
+		if ensureFilePartNames(payload) {
+			changed = true
+		}
+		// Tool results often embed a screenshot's base64 as text. A long
+		// session accumulates tens of megabytes of it, which can push the
+		// request past the upstream's body limit even though the model only
+		// needs the surrounding text.
+		if stripInlineBase64(payload) {
+			changed = true
+		}
+		if !changed {
+			out[tier] = body
+			continue
+		}
+		encoded, err := jsonutil.Marshal(payload)
+		if err != nil {
+			out[tier] = body
+			continue
+		}
+		out[tier] = encoded
+	}
+	return out
+}
+
+// maxRecentFileMessages is how many trailing messages may still carry file
+// attachments. Older PDFs are dropped: the gate rejects a request that carries
+// a file part on a node without file support, and an attachment from twenty
+// messages ago is not worth failing the whole turn for.
+const maxRecentFileMessages = 6
+
+func dropOldFileParts(payload any) bool {
+	root, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	messages, ok := root["messages"].([]any)
+	if !ok || len(messages) <= maxRecentFileMessages {
+		return false
+	}
+	changed := false
+	for _, message := range messages[:len(messages)-maxRecentFileMessages] {
+		if dropFileParts(message) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// ensureFilePartNames names a PDF file part. The /inference gate accepts a PDF
+// only as {"type":"file","file":{"filename":"x.pdf","file_data":"data:application/pdf;base64,..."}};
+// the same bytes without a filename are rejected as a file content part.
+func ensureFilePartNames(node any) bool {
+	changed := false
+	switch value := node.(type) {
+	case map[string]any:
+		for _, child := range value {
+			if ensureFilePartNames(child) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, item := range value {
+			if part, ok := item.(map[string]any); ok {
+				kind := jsonutil.StringAt(part, "type")
+				if kind == "file" || kind == "input_file" {
+					if _, image := imagePartURL(part); !image {
+						if ensureFileName(part) {
+							changed = true
+						}
+					}
+				}
+			}
+			if ensureFilePartNames(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func ensureFileName(part map[string]any) bool {
+	target := part
+	if file := jsonutil.MapAt(part, "file"); len(file) > 0 {
+		target = file
+	}
+	data := jsonutil.FirstString(jsonutil.StringAt(target, "file_data"), jsonutil.StringAt(part, "file_data"))
+	media := jsonutil.FirstString(jsonutil.StringAt(target, "media_type"), jsonutil.StringAt(part, "media_type"))
+	name := jsonutil.FirstString(jsonutil.StringAt(target, "filename"), jsonutil.StringAt(part, "filename"))
+	pdf := strings.HasPrefix(data, "data:application/pdf") ||
+		strings.Contains(strings.ToLower(media), "pdf") ||
+		strings.HasSuffix(strings.ToLower(name), ".pdf")
+	if !pdf {
+		return false
+	}
+	changed := false
+	if data != "" && !strings.HasPrefix(data, "data:") {
+		target["file_data"] = "data:application/pdf;base64," + data
+		changed = true
+	}
+	if name == "" {
+		target["filename"] = "dokumen.pdf"
+		return true
+	}
+	// The gate rejects a filename that is a path ("/Users/.../laporan.pdf");
+	// it must be a bare name.
+	if base := path.Base(strings.ReplaceAll(name, "\\", "/")); base != name {
+		target["filename"] = base
+		changed = true
+	}
+	return changed
+}
+
+// collectImageParts records image file parts in document order, so the last
+// entries are the newest.
+func collectImageParts(node any, refs *[]imagePartRef) {
+	switch value := node.(type) {
+	case map[string]any:
+		for _, child := range value {
+			collectImageParts(child, refs)
+		}
+	case []any:
+		for i, item := range value {
+			if part, ok := item.(map[string]any); ok {
+				if url, image := imagePartSource(part); image {
+					*refs = append(*refs, imagePartRef{list: value, index: i, part: part, url: url})
+				}
+			}
+			collectImageParts(item, refs)
+		}
+	}
+}
+
+// base64DataURI matches an inline base64 payload so the bytes can be dropped
+// from text while keeping the surrounding JSON readable.
+var base64DataURI = regexp.MustCompile(`data:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+`)
+
+// stripInlineBase64 removes base64 payloads embedded in text fields (tool
+// output is a string) but leaves real attachment fields alone: url, uri,
+// file_data, data and image_url carry the bytes the model actually needs.
+func stripInlineBase64(node any) bool {
+	changed := false
+	switch value := node.(type) {
+	case map[string]any:
+		for key, child := range value {
+			if text, ok := child.(string); ok {
+				if key == "url" || key == "uri" || key == "file_data" || key == "data" || key == "image_url" {
+					continue
+				}
+				if len(text) > 4096 && strings.Contains(text, ";base64,") {
+					value[key] = base64DataURI.ReplaceAllString(text, "data:application/octet-stream;base64,[dihapus]")
+					changed = true
+				}
+				continue
+			}
+			if stripInlineBase64(child) {
+				changed = true
+			}
+		}
+	case []any:
+		for i, child := range value {
+			if text, ok := child.(string); ok {
+				if len(text) > 4096 && strings.Contains(text, ";base64,") {
+					value[i] = base64DataURI.ReplaceAllString(text, "data:application/octet-stream;base64,[dihapus]")
+					changed = true
+				}
+				continue
+			}
+			if stripInlineBase64(child) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// imagePartSource returns the URL of any image part, including images that are
+// already inline as image_url/input_image. Older inline images count toward the
+// request size, so they are capped together with file images.
+func imagePartSource(part map[string]any) (string, bool) {
+	switch jsonutil.StringAt(part, "type") {
+	case "image_url", "input_image":
+		switch value := part["image_url"].(type) {
+		case string:
+			return value, value != ""
+		case map[string]any:
+			url := jsonutil.StringAt(value, "url")
+			return url, url != ""
+		}
+		return "", false
+	}
+	return imagePartURL(part)
+}
+
+func imagePartURL(part map[string]any) (string, bool) {
+	switch jsonutil.StringAt(part, "type") {
+	case "file", "input_file":
+	default:
+		return "", false
+	}
+	file := jsonutil.MapAt(part, "file")
+	url := jsonutil.FirstString(
+		jsonutil.StringAt(part, "uri"), jsonutil.StringAt(part, "url"),
+		jsonutil.StringAt(file, "uri"), jsonutil.StringAt(file, "url"),
+	)
+	media := jsonutil.FirstString(
+		jsonutil.StringAt(part, "media_type"), jsonutil.StringAt(part, "mime"),
+		jsonutil.StringAt(file, "media_type"), jsonutil.StringAt(file, "mime"),
+	)
+	data := jsonutil.FirstString(jsonutil.StringAt(part, "file_data"), jsonutil.StringAt(file, "file_data"))
+	if url == "" && strings.HasPrefix(data, "data:") {
+		url = data
+		data = ""
+	}
+	if url == "" && data != "" && strings.HasPrefix(media, "image/") {
+		url = "data:" + media + ";base64," + data
+	}
+	if strings.HasPrefix(url, "data:image/") || strings.HasPrefix(url, "https://") && strings.HasPrefix(media, "image/") {
+		return url, true
+	}
+	return "", false
 }
 
 // doUpstreamTiers runs one routing pass and reports the response, the route
@@ -445,9 +981,39 @@ func (g *Gateway) maxAnonymousExits() int {
 // tiers. It returns the last response (body still open), else the last error,
 // plus the number of attempts made.
 func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
-	if g.usesWARP(route.ID, config.TierZen, true) {
-		return g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset)
+	if !g.usesWARP(route.ID, config.TierZen, true) {
+		return g.doStaticAnonymousUpstream(ctx, route, bodies, ids, attemptOffset)
 	}
+	// The WARP pool is the first egress source, but it can run dry while the
+	// static proxies still hold quota on other /64 blocks. Try them before
+	// failing the request: an empty pool is not the same as an exhausted one.
+	warpResp, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset)
+	if warpResp != nil && warpResp.StatusCode/100 == 2 {
+		return warpResp, warpErr, warpAttempts
+	}
+	if ctx.Err() != nil || !g.hasStaticProxies() {
+		return warpResp, warpErr, warpAttempts
+	}
+	staticResp, staticErr, staticAttempts := g.doStaticAnonymousUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts)
+	if staticResp != nil || staticErr == nil {
+		if warpResp != nil {
+			httpx.DrainAndClose(warpResp.Body)
+		}
+		return staticResp, staticErr, warpAttempts + staticAttempts
+	}
+	return warpResp, warpErr, warpAttempts + staticAttempts
+}
+
+// hasStaticProxies reports whether the operator configured at least one real
+// proxy. RuntimeProxies substitutes ["direct"] when the list is empty.
+func (g *Gateway) hasStaticProxies() bool {
+	proxies := g.cfg.RuntimeProxies()
+	return len(proxies) > 0 && !(len(proxies) == 1 && proxies[0] == "direct")
+}
+
+// doStaticAnonymousUpstream is the anonymous lane carried by the configured
+// static proxies, with no WARP pool involved.
+func (g *Gateway) doStaticAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
 	// The breaker holds the lane shut for an hour-scale window after repeated
 	// failures: poking a flagged upstream again would only extend the block.
 	if !g.anonymous.AllowAttempt() {
@@ -474,6 +1040,12 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 	if g.anonymous.HasPool() && g.cfg.Retry.MaxAttempts > limit {
 		limit = g.cfg.Retry.MaxAttempts
 	}
+	// Same file-part budget as the WARP lane (see maxFilePartAttempts in
+	// warp.go): a rejected attachment needs a few identity draws to reach a
+	// node that renders it instead of failing on the first node it lands on.
+	if pdfPartCount(bodies) > 0 && limit < maxFilePartAttempts {
+		limit = maxFilePartAttempts
+	}
 	// A relay-pinned diagnostic sends exactly one attempt through the chosen
 	// exit, so the answer describes that relay alone. An unresolvable relay is
 	// an error rather than a silent fallback, because a typo would otherwise
@@ -487,6 +1059,9 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		limit = 1
 	}
 	proxies := 0
+	// filePartRotations counts the fresh identities drawn for a rejected file
+	// part, mirroring the WARP lane.
+	filePartRotations := 0
 	attempts := 0
 	rawBody := bodies[config.TierZen]
 	if len(rawBody) == 0 {
@@ -600,6 +1175,16 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 				break
 			} else {
 				g.logger.Debug("anonymous upstream returned an error response; trying the next upstream or proxy", "component", "upstream", "event", "anonymous_attempt_response_failed", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", config.RedactURL(node.proxy.name), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
+			}
+			// Mirror the WARP lane: a file-part rejection is node-specific, and
+			// the upstream pins the conversation to a node by session identity,
+			// so rotate the identity to draw a different node instead of
+			// repeating the same 400 on every proxy.
+			if isFilePartRejection(resp) && filePartRotations < maxFilePartRotations {
+				filePartRotations++
+				ids.Session = identity.CanonicalSessionID(identity.RandomID("file", 16))
+				ids.ChildSession = ids.Session
+				g.logger.Info("file part rejected; rotating session identity to reach a node that renders it", "component", "upstream", "event", "anonymous_identity_rotate_file_part", "request_id", ids.Request, "attempt", attempts, "rotation", filePartRotations, "tier", config.TierZen)
 			}
 			if index+1 < len(upstreams) && !node.proxy.healthy.Load() {
 				break
@@ -1209,6 +1794,12 @@ func (g *Gateway) observeAnonymousResult(ctx context.Context, node *anonymousNod
 	if err == nil && status/100 == 2 {
 		g.anonymous.MarkSuccess(node)
 		g.anonymous.NoteSuccess()
+	} else if isFilePartRejection(resp) {
+		// This node cannot serve a file part; another exit can. Cooling the
+		// exit or counting this toward the lane breaker would stop the scan
+		// before an accepting node is reached, so leave both untouched and
+		// let the cursor move on to the next exit.
+		return
 	} else {
 		g.anonymous.MarkFailure(node, resp, err)
 		if resp != nil && peekNetworkAbuseBlock(resp) {
@@ -1643,4 +2234,74 @@ func (g *Gateway) relayPin(ctx context.Context, current *proxyTransport) (*proxy
 		return pinned, true
 	}
 	return current, false
+}
+
+// Deprecated: the gateway no longer strips a rejected file part. Stripping made
+// the model lose the attachment and hunt for the file on disk; the 2026-12-11
+// incident showed the identical PDF is accepted by another upstream node, so
+// doUpstream returns the honest upstream error and the anonymous lanes rotate
+// the session identity instead (see maxFilePartRotations in warp.go). Kept only
+// for the regression tests that pin the old helper's behaviour.
+//
+// stripFileParts replaces file content parts with a text note so a request can
+// be replayed when the upstream gate answers 400 "file content parts are not
+// supported here". That answer depends on the upstream node an exit lands on,
+// not on the request, so the retry normally succeeds and the conversation
+// continues without the attachment.
+func stripFileParts(bodies map[config.Tier][]byte) (map[config.Tier][]byte, bool) {
+	out := make(map[config.Tier][]byte, len(bodies))
+	changed := false
+	for tier, body := range bodies {
+		if len(body) == 0 {
+			out[tier] = body
+			continue
+		}
+		var payload any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			out[tier] = body
+			continue
+		}
+		if !dropFileParts(payload) {
+			out[tier] = body
+			continue
+		}
+		encoded, err := jsonutil.Marshal(payload)
+		if err != nil {
+			out[tier] = body
+			continue
+		}
+		out[tier] = encoded
+		changed = true
+	}
+	return out, changed
+}
+
+func dropFileParts(node any) bool {
+	changed := false
+	switch value := node.(type) {
+	case map[string]any:
+		for _, child := range value {
+			if dropFileParts(child) {
+				changed = true
+			}
+		}
+	case []any:
+		for i, item := range value {
+			part, ok := item.(map[string]any)
+			if ok {
+				kind := jsonutil.StringAt(part, "type")
+				if kind == "file" || kind == "input_file" {
+					if _, image := imagePartURL(part); !image {
+						value[i] = map[string]any{"type": "text", "text": "[lampiran tidak dikirim: upstream menolak file part]"}
+						changed = true
+						continue
+					}
+				}
+			}
+			if dropFileParts(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }

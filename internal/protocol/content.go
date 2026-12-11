@@ -40,12 +40,39 @@ func decodeOpenAIBlocksChecked(value any) ([]bridgeBlock, error) {
 				blocks = append(blocks, bridgeBlock{Kind: "image", URL: jsonutil.StringAt(part, "image_url")})
 			case "file", "input_file":
 				file := jsonutil.MapAt(part, "file")
+				data := jsonutil.FirstString(jsonutil.StringAt(part, "file_data"), jsonutil.StringAt(file, "file_data"))
+				url := jsonutil.FirstString(
+					jsonutil.StringAt(part, "uri"), jsonutil.StringAt(part, "url"),
+					jsonutil.StringAt(file, "uri"), jsonutil.StringAt(file, "url"),
+				)
+				media := jsonutil.FirstString(
+					jsonutil.StringAt(part, "media_type"), jsonutil.StringAt(part, "mime"),
+					jsonutil.StringAt(file, "media_type"), jsonutil.StringAt(file, "mime"),
+				)
+				// A client may inline the bytes as a data URI (OpenCode's read
+				// tool returns {"type":"file","uri":"data:image/png;base64,..."}).
+				// Split it into media type and payload so the file can be
+				// re-encoded as the image part the free tier accepts.
+				if strings.HasPrefix(url, "data:") {
+					header, payload, cut := strings.Cut(strings.TrimPrefix(url, "data:"), ",")
+					if cut {
+						inlined, base64 := strings.CutSuffix(header, ";base64")
+						if media == "" {
+							media = inlined
+						}
+						if base64 && data == "" {
+							data = payload
+							url = ""
+						}
+					}
+				}
 				blocks = append(blocks, bridgeBlock{
 					Kind:      "file",
+					URL:       url,
 					FileID:    jsonutil.FirstString(jsonutil.StringAt(part, "file_id"), jsonutil.StringAt(file, "file_id")),
 					Filename:  jsonutil.FirstString(jsonutil.StringAt(part, "filename"), jsonutil.StringAt(file, "filename")),
-					MediaType: jsonutil.FirstString(jsonutil.StringAt(part, "media_type"), jsonutil.StringAt(file, "media_type")),
-					Data:      jsonutil.FirstString(jsonutil.StringAt(part, "file_data"), jsonutil.StringAt(file, "file_data")),
+					MediaType: media,
+					Data:      data,
 				})
 			default:
 				return nil, fmt.Errorf("unsupported OpenAI content block type %q", jsonutil.StringAt(part, "type"))
@@ -261,6 +288,18 @@ func encodeChatBlocks(blocks []bridgeBlock) any {
 			}
 			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}})
 		case "file":
+			// The free tier rejects file parts outright and asks for images as
+			// image_url, so an image carried as a file is emitted as one.
+			if strings.HasPrefix(block.MediaType, "image/") {
+				url := block.URL
+				if url == "" && block.Data != "" {
+					url = "data:" + block.MediaType + ";base64," + block.Data
+				}
+				if url != "" {
+					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}})
+					break
+				}
+			}
 			file := map[string]any{}
 			jsonutil.Put(file, "file_id", block.FileID)
 			jsonutil.Put(file, "file_data", block.Data)

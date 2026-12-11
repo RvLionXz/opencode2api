@@ -31,6 +31,19 @@ var errWARPUnavailable = errors.New("WARP egress is unavailable")
 // because the request never reached the upstream.
 const warpUnavailableMessage = "no WARP exit could carry this free-model request; the upstream was not contacted. Check the WARP switch and this host's UDP access to the Cloudflare endpoint."
 
+func writeWARPUnavailable(w http.ResponseWriter, protocol wire.Protocol, err error, requestID string) {
+	message := warpUnavailableMessage
+	var hint interface{ RetryAfter() time.Duration }
+	if errors.As(err, &hint) {
+		if delay := hint.RetryAfter(); delay > 0 {
+			seconds := (delay + time.Second - 1) / time.Second
+			w.Header().Set("Retry-After", fmt.Sprint(int64(seconds)))
+			message = "WARP exits are cooling down; retry after the indicated delay"
+		}
+	}
+	wire.WriteError(w, protocol, http.StatusServiceUnavailable, message, "warp_unavailable", requestID)
+}
+
 // usesWARP reports whether this request's egress must bypass proxies. Only
 // free models on the anonymous lane and the Zen key tier qualify; the Go plan
 // and paid models keep their proxy bindings.
@@ -165,17 +178,24 @@ func warpFailReason(err error) string {
 // that releases the exit when closed. The egress label is returned for
 // telemetry ("warp:<public address>").
 func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration) (*http.Response, string, error) {
+	return g.doWARPAttemptReporting(ctx, req, baseURL, model, firstEventTimeout, true)
+}
+
+// doWARPAttemptReporting is doWARPAttempt with the 429 penalty made optional.
+// The anonymous lane passes false for its first attempt so one session-scoped
+// 429 does not bench a healthy exit before the identity is rotated.
+func (g *Gateway) doWARPAttemptReporting(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration, reportRateLimit bool) (*http.Response, string, error) {
 	lease, err := g.warp.Acquire(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
-		return nil, "", fmt.Errorf("%w: %v", errWARPUnavailable, err)
+		return nil, "", fmt.Errorf("%w: %w", errWARPUnavailable, err)
 	}
 	owned, err := g.newWarpLease(lease, g.warpUsesBun(baseURL, model))
 	if err != nil {
 		lease.Release()
-		return nil, "", fmt.Errorf("%w: %v", errWARPUnavailable, err)
+		return nil, "", fmt.Errorf("%w: %w", errWARPUnavailable, err)
 	}
 	label := "warp:" + lease.EgressKey()
 	setWarpEgress(ctx, label)
@@ -188,11 +208,8 @@ func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL,
 		owned.close()
 		return nil, label, err
 	}
-	if !diagnostic {
-		var body []byte
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-			body = peekResponseBody(resp)
-		}
+	if !diagnostic && (resp.StatusCode == http.StatusForbidden || (resp.StatusCode == http.StatusTooManyRequests && reportRateLimit)) {
+		body := peekResponseBody(resp)
 		var retryAfter time.Duration
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
@@ -219,6 +236,26 @@ func warpProxy(label string) *proxyTransport {
 	}
 	return &proxyTransport{name: label}
 }
+
+// A file-part rejection is a property of the upstream node a session identity
+// maps to, not of the request. The 2026-12-11 logs show the identical PDF body
+// accepted on one node (the model saw the rendered pages) and rejected with
+// "file content parts are not supported here" on another, and every request
+// that finally rendered the PDF had rotated its session identity at least once
+// (the upstream pins a conversation to a node by session; see the affinity
+// note in doUpstream). Retrying the same identity therefore keeps reaching the
+// same node and burns the attempt budget on it. These bounds draw a new node
+// instead.
+const (
+	// maxFilePartRotations caps the fresh session identities a request with a
+	// rejected file part may draw. An accepting node showed up between 1 in 2
+	// and 1 in 45 draws on 2026-12-11, so eight draws cover the common case
+	// without turning a pathological pool into minutes of retrying.
+	maxFilePartRotations = 8
+	// maxFilePartAttempts is the attempt budget granted to a request that still
+	// carries a PDF, so the rotations above have room to run.
+	maxFilePartAttempts = 24
+)
 
 // doWarpAnonymousUpstream is the anonymous lane with WARP as its only egress.
 // It walks the same two upstream gates (v2 /inference first, v1 /zen second)
@@ -251,6 +288,12 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 		// A title request gets one attempt: on failure it is answered locally.
 		limit = 1
 	}
+	// A PDF request only renders on a node that accepts file parts, and the
+	// identity rotations below are what reach one. Give it enough attempts for
+	// those draws; a plain turn keeps the configured budget.
+	if pdfPartCount(bodies) > 0 && limit < maxFilePartAttempts {
+		limit = maxFilePartAttempts
+	}
 	firstEventTimeout := time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds) * time.Second
 	var lastResponse *http.Response
 	defer func() {
@@ -262,6 +305,15 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 	blocked, halted := false, false
 	attempts := 0
 	triedEgresses := make(map[string]bool)
+	// A free-tier 429 is scoped to the session identity, so rotating that
+	// identity is much cheaper than walking and benching every exit. Rotate
+	// once on the first 429 and keep trying exits with the fresh identity;
+	// rotating after the whole pool is benched turned one request into up to
+	// 40 attempts and several minutes of client "Working".
+	identityRotated := false
+	// filePartRotations counts the fresh identities drawn for a rejected file
+	// part; see the maxFilePartRotations note above.
+	filePartRotations := 0
 	for attempts < limit {
 		if ctx.Err() != nil {
 			if lastErr == nil {
@@ -288,7 +340,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			}
 			setRequestCredential(ctx, config.TierZen, "anonymous", "anonymous", true, nil)
 			started := time.Now()
-			resp, egress, err := g.doWARPAttempt(ctx, req, baseURL, route.ID, firstEventTimeout)
+			resp, egress, err := g.doWARPAttemptReporting(ctx, req, baseURL, route.ID, firstEventTimeout, identityRotated)
 			duration := time.Since(started)
 			lastResponse = replaceRetryResponse(lastResponse, resp)
 			if ctx.Err() != nil {
@@ -308,6 +360,9 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			}
 			lastErr = err
 			if err != nil {
+				if errors.Is(err, errWARPUnavailable) {
+					return nil, err, attempts
+				}
 				g.logger.Debug("anonymous WARP transport attempt failed", "component", "upstream", "event", "anonymous_attempt_transport_failed", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", egress, "duration_ms", duration.Milliseconds(), "error", err)
 				// A broken tunnel affects both upstream gates; rotate the exit
 				// instead of repeating the request on the same lease.
@@ -326,11 +381,38 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 				break
 			}
 			if status == http.StatusTooManyRequests {
+				if body := peekResponseBody(resp); len(body) > 0 {
+					snippet := config.SecretRedactor().String(string(body))
+					if len(snippet) > 240 {
+						snippet = snippet[:240]
+					}
+					g.logger.Debug("anonymous WARP 429 body", "component", "upstream", "event", "anonymous_429_body", "request_id", ids.Request, "attempt", attempts, "retry_after", resp.Header.Get("Retry-After"), "snippet", snippet)
+				}
+				if !identityRotated {
+					identityRotated = true
+					ids.Session = identity.CanonicalSessionID(identity.RandomID("retry", 16))
+					ids.ChildSession = ids.Session
+					g.logger.Info("anonymous 429; rotating session identity before trying more exits", "component", "upstream", "event", "anonymous_identity_rotate_early", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen)
+				}
 				triedEgresses[strings.TrimPrefix(egress, "warp:")] = true
 				if !g.warp.HasUntriedActive(triedEgresses) {
 					g.logger.Warn("all active WARP exits exhausted or cooling down; stopping retries", "component", "upstream", "event", "warp_429_exhausted", "request_id", ids.Request, "attempt", attempts)
 					break
 				}
+			}
+			// The node that carries this attempt refused the file part. Rotate
+			// the session identity so the next exit scan draws a different node
+			// instead of repeating the same 400 on the node this identity is
+			// pinned to (2026-12-12: before this, a PDF request could burn
+			// 10-26 attempts on one rejecting node and then lose its attachment).
+			// The response itself is kept, so if every draw fails the client
+			// still receives the honest upstream error rather than a silent
+			// "attachment not sent" note.
+			if isFilePartRejection(resp) && filePartRotations < maxFilePartRotations {
+				filePartRotations++
+				ids.Session = identity.CanonicalSessionID(identity.RandomID("file", 16))
+				ids.ChildSession = ids.Session
+				g.logger.Info("file part rejected; rotating session identity to reach a node that renders it", "component", "upstream", "event", "anonymous_identity_rotate_file_part", "request_id", ids.Request, "attempt", attempts, "rotation", filePartRotations, "tier", config.TierZen)
 			}
 			g.logger.Debug("anonymous WARP upstream returned an error response; trying the next upstream or exit", "component", "upstream", "event", "anonymous_attempt_response_failed", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", egress, "status", status, "duration_ms", duration.Milliseconds())
 			if index+1 < len(upstreams) {
@@ -345,7 +427,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 				break
 			}
 		}
-		if !leaseBlocked && lastStatus != http.StatusTooManyRequests {
+		if !leaseBlocked && lastStatus != http.StatusTooManyRequests && !isFilePartRejection(lastResponse) {
 			if pause, tripped := g.anonymous.NoteFailure(); tripped {
 				g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "status", lastStatus, "paused_for", pause.String())
 				break

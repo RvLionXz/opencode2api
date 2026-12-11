@@ -17,7 +17,7 @@ const DefaultPoolSize = 2
 // egressCooldown keeps a public /64 (or IPv4 /32) that the upstream has
 // rejected out of the pool for this long. The free tier scopes its quota to
 // that block, so a new tunnel inside it would only repeat the same answer.
-const egressCooldown = 30 * time.Minute
+const egressCooldown = 5 * time.Minute
 
 // refillRetryDelay spaces out a failed registration attempt. Successful
 // registrations run back to back in the background.
@@ -45,6 +45,13 @@ const scaleDownDelay = 60 * time.Second
 // ErrClosed is returned when a pool is used after Close. Callers use it to
 // tell a retiring pool apart from a temporary capacity wait.
 var ErrClosed = errors.New("WARP pool is closed")
+
+// cooldownError lets callers return a bounded Retry-After instead of waiting
+// for their request deadline when every retained egress is cooling down.
+type cooldownError struct{ delay time.Duration }
+
+func (e *cooldownError) Error() string             { return "all WARP exits are cooling down" }
+func (e *cooldownError) RetryAfter() time.Duration { return e.delay }
 
 type logger interface {
 	Debugf(string, ...interface{})
@@ -291,6 +298,9 @@ func (p *Pool) desiredLocked() int {
 
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
@@ -306,6 +316,19 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 				// Demand just rose: grow the ring toward it in the background.
 				p.startRefill()
 				return &Lease{pool: p, exit: active}, nil
+			}
+		}
+		if len(p.active) == 0 {
+			now := time.Now()
+			var delay time.Duration
+			for _, until := range p.cooling {
+				if remaining := until.Sub(now); remaining > 0 && (delay == 0 || remaining < delay) {
+					delay = remaining
+				}
+			}
+			if delay > 0 {
+				p.mu.Unlock()
+				return nil, &cooldownError{delay: delay}
 			}
 		}
 		p.waiting++
@@ -451,20 +474,23 @@ func (p *Pool) replace(old *exit, reason string) {
 		return
 	}
 	if err != nil {
-		restored := len(p.active) == 0
-		if restored {
+		// Registration failed: never leave the pool empty. Bring the rejected
+		// exit back as the last resort, but keep its cooling deadline so the
+		// same block is not registered again while the upstream still refuses
+		// it. An empty pool turns every request into a 503.
+		if len(p.active) == 0 {
 			old.clearPenalty()
 			if key := old.egressKey(); key != "" {
 				p.reserved[key] = true
-				delete(p.cooling, key)
 			}
 			p.active = append(p.active, old)
 			p.notifyLocked()
+			p.mu.Unlock()
+			p.startRefill()
+			return
 		}
 		p.mu.Unlock()
-		if !restored {
-			old.retire()
-		}
+		old.retire()
 		if p.logger != nil {
 			if pause := registrationPause(err); pause > 0 {
 				p.logger.Infof("OpenCode WARP replacement paused for %s", pause.Round(time.Second))

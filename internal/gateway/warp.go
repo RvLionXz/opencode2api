@@ -259,7 +259,7 @@ const (
 	// maxFilePartAttempts is the attempt budget granted to a request that still
 	// carries a PDF, so the rotations above have room to run.
 	maxFilePartAttempts = 24
-	// filePartAttemptTimeout is the per-attempt deadline for a request that
+	// filePartAttemptTimeout is the per-attempt deadline for a WARP request that
 	// still carries a PDF. A node that accepts the file has to ingest and
 	// render every page before it releases response headers. The 2026-12-12
 	// session "Membaca file PDF" showed this twice: a 158-page PDF died as
@@ -267,10 +267,15 @@ const (
 	// (performance.attempt_timeout_seconds) — that bound was killing nodes that
 	// were still rendering, not nodes that had rejected the file — and a 3.6 MB
 	// 10-slide deck only succeeded because the accepting node was allowed ~90s
-	// to render it. File requests get a longer floor so a slow accepting node
-	// finishes within the 300s request budget; a plain turn keeps the configured
-	// attempt timeout.
+	// to render it. WARP accepts the file and streams, so a long floor is safe.
 	filePartAttemptTimeout = 120 * time.Second
+	// filePartStaticAttemptTimeout is the same floor for the static-proxy lane,
+	// but shorter. Static exits mostly answer fast (429/400), yet a few hang
+	// until the deadline: on 2026-12-12 a WARP outage pushed a 3.6 MB deck onto
+	// the static lane and two hung exits each ate the full 120s before the next
+	// round found a node that rendered in ~57s. 60s still covers a real render
+	// (the same deck finished in ~57s) while turning a hung round over sooner.
+	filePartStaticAttemptTimeout = 60 * time.Second
 )
 
 // doWarpAnonymousUpstream is the anonymous lane with WARP as its only egress.

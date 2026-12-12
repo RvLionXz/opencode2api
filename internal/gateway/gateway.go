@@ -115,7 +115,12 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 	if err != nil {
 		return nil, err
 	}
-	transports, err := transportPool(cfg.RuntimeProxies(), cfg.Performance, cfg.Performance.AttemptTimeout(time.Duration(cfg.Retry.TimeoutSeconds)*time.Second))
+	// The transport's response-header wait is the request-level ceiling; the
+	// real per-attempt deadline is the doInferenceAttempt timer (g.attemptTimeout,
+	// raised to filePartAttemptTimeout for file requests). Passing the 20s
+	// attempt bound here instead would let the transport cut a slow file render
+	// before the attempt timer could allow it.
+	transports, err := transportPool(cfg.RuntimeProxies(), cfg.Performance, time.Duration(cfg.Retry.TimeoutSeconds)*time.Second)
 	if err != nil {
 		return nil, err
 	}

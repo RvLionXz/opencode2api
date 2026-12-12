@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"opencode2api/internal/config"
@@ -1084,6 +1085,20 @@ func (g *Gateway) doStaticAnonymousUpstream(ctx context.Context, route models.Ro
 	for i, baseURL := range upstreams {
 		preparedBodies[i], toolRenames[i] = prepareAnonymousBody(rawBody, protocol, models.IsV1Upstream(baseURL), g.cfg.Upstream.PromptEnvironment)
 	}
+	// A file request is dominated by which upstream node the exit draws and by
+	// the node's render time, so race a few exits in parallel with the longer
+	// filePartAttemptTimeout — same as the WARP lane (doWarpFileRace). A relay
+	// diagnostic pins one exit, so it keeps the sequential path.
+	if pdfPartCount(bodies) > 0 && !isTitle {
+		if _, relay := relayOverrideFrom(ctx); !relay {
+			attemptTimeout := g.attemptTimeout
+			if attemptTimeout < filePartStaticAttemptTimeout {
+				attemptTimeout = filePartStaticAttemptTimeout
+			}
+			firstEventTimeout := time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds) * time.Second
+			return g.doStaticFileRace(ctx, route, &cursor, upstreams[0], preparedBodies[0], toolRenames[0], protocol, ids, attemptOffset, firstEventTimeout, attemptTimeout, limit)
+		}
+	}
 	for proxies < limit {
 		if ctx.Err() != nil {
 			// The request-level budget is already gone. Stop scanning instead
@@ -1232,6 +1247,228 @@ func (g *Gateway) doStaticAnonymousUpstream(ctx context.Context, route models.Ro
 		// are skipped. A request-level rejection wins over a block seen on an
 		// earlier exit: it is the error the client can act on, and forwarding
 		// the block instead would hide the real cause.
+		if halted {
+			return lastResponse, errDeterministicClientRejection, attempts
+		}
+		if blocked {
+			return lastResponse, errFreeTierIPBlocked, attempts
+		}
+		return lastResponse, nil, attempts
+	}
+	if blocked {
+		return nil, errFreeTierIPBlocked, attempts
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no healthy anonymous proxies available")
+		if !g.transports.hasHealthy() {
+			lastErr = fmt.Errorf("no healthy anonymous proxies available: %w", errProxyUnavailable)
+		}
+	}
+	return nil, lastErr, attempts
+}
+
+// doStaticFileRace is the file-part variant of the static-proxy anonymous lane.
+// It mirrors doWarpFileRace: several exits are tried at once, each with a fresh
+// session identity and the longer filePartAttemptTimeout, and the first 2xx
+// wins while the rest are cancelled. Proxy health, the free-tier IP-block
+// marking and the lane breaker are fed back on the main goroutine so the shared
+// pool state is updated exactly as the sequential walk would update it.
+func (g *Gateway) doStaticFileRace(ctx context.Context, route models.Route, cursor *anonymousCursor, baseURL string, body []byte, rename *wire.ToolRenames, protocol wire.Protocol, baseIDs identity.RequestIDs, attemptOffset int, firstEventTimeout, attemptTimeout time.Duration, limit int) (response *http.Response, resultErr error, resultAttempts int) {
+	const raceWidth = 3
+	attempts := 0
+	var lastResponse *http.Response
+	var lastErr error
+	blocked, halted := false, false
+	defer func() {
+		if lastResponse != nil && lastResponse != response {
+			httpx.DrainAndClose(lastResponse.Body)
+		}
+	}()
+	for attempts < limit {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		// Draw up to raceWidth distinct usable exits from the cursor. The
+		// cursor is only touched here, on the main goroutine.
+		nodes := make([]*anonymousNode, 0, raceWidth)
+		for len(nodes) < raceWidth && attempts+len(nodes) < limit {
+			node := cursor.Next()
+			if node == nil {
+				break
+			}
+			nodes = append(nodes, node)
+		}
+		if len(nodes) == 0 {
+			blocked = g.anonymous.blockedExits(time.Now())
+			break
+		}
+		if meta := telemetry.MetaFromContext(ctx); meta != nil {
+			meta.Attempts = attemptOffset + attempts + len(nodes)
+			meta.Tier = string(config.TierZen)
+		}
+		// Same gate and renames for every raced exit: shape once here, not from
+		// the goroutines, because setRequestShape writes shared telemetry.
+		setRequestShape(ctx, false, rename)
+		setRequestCredential(ctx, config.TierZen, "anonymous", "anonymous", true, nil)
+
+		ctxs := make([]context.Context, len(nodes))
+		cancels := make([]context.CancelFunc, len(nodes))
+		for i := range nodes {
+			ctxs[i], cancels[i] = context.WithCancel(ctx)
+		}
+
+		type staticAttempt struct {
+			slot      int
+			attemptNo int
+			ids       identity.RequestIDs
+			node      *anonymousNode
+			resp      *http.Response
+			err       error
+			duration  time.Duration
+		}
+		ch := make(chan staticAttempt, len(nodes))
+		var wg sync.WaitGroup
+		for i, node := range nodes {
+			attempts++
+			slot, no := i, attempts
+			id := baseIDs
+			id.Session = identity.CanonicalSessionID(identity.RandomID("file", 16))
+			id.ChildSession = id.Session
+			gctx := telemetry.WithRequestMeta(ctxs[i], nil)
+			wg.Add(1)
+			go func(slot, no int, id identity.RequestIDs, node *anonymousNode, gctx context.Context) {
+				defer wg.Done()
+				req, err := upstreamRequest(gctx, baseURL, protocol, body, id, anonymousZenKey)
+				if err != nil {
+					ch <- staticAttempt{slot: slot, attemptNo: no, ids: id, node: node, err: err}
+					return
+				}
+				if node.proxy.pool {
+					req.Close = true
+				}
+				started := time.Now()
+				resp, err := doInferenceAttempt(g.inferenceClient(node.proxy, baseURL, route.ID), req, firstEventTimeout, attemptTimeout)
+				ch <- staticAttempt{slot: slot, attemptNo: no, ids: id, node: node, resp: resp, err: err, duration: time.Since(started)}
+			}(slot, no, id, node, gctx)
+		}
+
+		collected := make([]staticAttempt, 0, len(nodes))
+		winnerSlot := -1
+		for j := 0; j < len(nodes); j++ {
+			r := <-ch
+			collected = append(collected, r)
+			if winnerSlot < 0 && r.err == nil && upstreamStatus(r.resp)/100 == 2 {
+				winnerSlot = r.slot
+				for idx, cancel := range cancels {
+					if idx != winnerSlot {
+						cancel()
+					}
+				}
+			}
+		}
+		wg.Wait()
+
+		// Feed proxy health and the breaker on the main goroutine, exactly as
+		// the sequential walk does. Cancelled losers are not real failures.
+		for _, r := range collected {
+			if r.err != nil && errors.Is(r.err, context.Canceled) {
+				continue
+			}
+			g.recordUpstreamAttempt(ctx, route, r.ids, attemptOffset+r.attemptNo, "anonymous", "anonymous", true, r.node.proxy, r.resp, r.err, r.duration)
+			if r.resp != nil && peekNetworkAbuseBlock(r.resp) {
+				r.node.proxy.markBlocked(time.Now().Add(g.freeTierBlockTTL()))
+				blocked = true
+			}
+			if r.err != nil {
+				if r.resp == nil {
+					lastErr = asProxyUnavailable(r.node.proxy, r.err)
+				}
+				g.observeAnonymousResult(ctx, r.node, r.resp, r.err)
+			} else if r.resp != nil {
+				if isDeterministicClientResponse(r.resp.StatusCode, peekResponseBody(r.resp)) {
+					halted = true
+				}
+				g.observeAnonymousResult(ctx, r.node, r.resp, nil)
+			}
+		}
+
+		if winnerSlot >= 0 {
+			var winner staticAttempt
+			for _, r := range collected {
+				if r.slot == winnerSlot {
+					winner = r
+					break
+				}
+			}
+			for _, r := range collected {
+				if r.resp != nil && r.resp != winner.resp {
+					httpx.DrainAndClose(r.resp.Body)
+				}
+			}
+			if lastResponse != nil {
+				httpx.DrainAndClose(lastResponse.Body)
+				lastResponse = nil
+			}
+			if winner.resp != nil && winner.resp.Body != nil {
+				winner.resp.Body = &cancelOnClose{ReadCloser: winner.resp.Body, cancel: cancels[winnerSlot]}
+			} else {
+				cancels[winnerSlot]()
+			}
+			g.logger.Debug("anonymous static file race accepted", "component", "upstream", "event", "anonymous_static_file_race_succeeded", "request_id", baseIDs.Request, "attempt", attempts, "race_width", len(nodes), "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "proxy", config.RedactURL(winner.node.proxy.name), "status", upstreamStatus(winner.resp), "duration_ms", winner.duration.Milliseconds())
+			return winner.resp, nil, attempts
+		}
+
+		// No winner this round: keep one representative failure, drain the rest.
+		var rep *http.Response
+		roundTransportOnly := true
+		for _, r := range collected {
+			if r.resp != nil {
+				roundTransportOnly = false
+				if rep == nil {
+					rep = r.resp
+				}
+			}
+		}
+		for _, r := range collected {
+			if r.resp != nil && r.resp != rep {
+				httpx.DrainAndClose(r.resp.Body)
+			}
+		}
+		for _, cancel := range cancels {
+			cancel()
+		}
+		if rep != nil {
+			if lastResponse != nil && lastResponse != rep {
+				httpx.DrainAndClose(lastResponse.Body)
+			}
+			lastResponse = rep
+		}
+		if halted || ctx.Err() != nil {
+			break
+		}
+		if g.anonymous.Open() {
+			break
+		}
+		if roundTransportOnly {
+			if lastErr == nil {
+				lastErr = errors.New("no healthy anonymous proxies available")
+			}
+			break
+		}
+	}
+
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err(), attempts
+	}
+	if blocked && g.anonymous.blockedExits(time.Now()) {
+		if pause, tripped := g.anonymous.ForceOpen(); tripped {
+			g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "reason", "all_exits_blocked", "request_id", baseIDs.Request, "paused_for", pause.String())
+		}
+	}
+	if lastResponse != nil {
 		if halted {
 			return lastResponse, errDeterministicClientRejection, attempts
 		}

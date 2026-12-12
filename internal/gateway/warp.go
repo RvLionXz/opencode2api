@@ -98,11 +98,15 @@ func (g *Gateway) newWarpLease(lease *warp.Lease, useBun bool) (*warpLease, erro
 	transport.MaxIdleConnsPerHost = perf.MaxIdleConnsPerHost
 	transport.MaxConnsPerHost = perf.MaxConnsPerHost
 	transport.IdleConnTimeout = time.Duration(perf.IdleConnTimeoutSeconds) * time.Second
-	transport.ResponseHeaderTimeout = g.attemptTimeout
+	// The per-attempt deadline is owned by doInferenceAttempt's timer, not the
+	// transport: a request carrying a PDF raises that deadline (see
+	// filePartAttemptTimeout) and a transport-level cap would cut it first. The
+	// request context and the attempt timer still bound every attempt.
+	transport.ResponseHeaderTimeout = 0
 	bun, err := httpx.NewBunTransport(httpx.BunOptions{
 		DialContext:           dial,
 		ConnectTimeout:        time.Duration(perf.ConnectTimeoutSeconds) * time.Second,
-		ResponseHeaderTimeout: g.attemptTimeout,
+		ResponseHeaderTimeout: 0,
 		IdleConnTimeout:       transport.IdleConnTimeout,
 		MaxIdleConnsPerHost:   perf.MaxIdleConnsPerHost,
 	})
@@ -178,13 +182,13 @@ func warpFailReason(err error) string {
 // that releases the exit when closed. The egress label is returned for
 // telemetry ("warp:<public address>").
 func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration) (*http.Response, string, error) {
-	return g.doWARPAttemptReporting(ctx, req, baseURL, model, firstEventTimeout, true)
+	return g.doWARPAttemptReporting(ctx, req, baseURL, model, firstEventTimeout, g.attemptTimeout, true)
 }
 
 // doWARPAttemptReporting is doWARPAttempt with the 429 penalty made optional.
 // The anonymous lane passes false for its first attempt so one session-scoped
 // 429 does not bench a healthy exit before the identity is rotated.
-func (g *Gateway) doWARPAttemptReporting(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration, reportRateLimit bool) (*http.Response, string, error) {
+func (g *Gateway) doWARPAttemptReporting(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout, attemptTimeout time.Duration, reportRateLimit bool) (*http.Response, string, error) {
 	lease, err := g.warp.Acquire(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -200,7 +204,7 @@ func (g *Gateway) doWARPAttemptReporting(ctx context.Context, req *http.Request,
 	label := "warp:" + lease.EgressKey()
 	setWarpEgress(ctx, label)
 	diagnostic := isDiagnosticRequest(ctx)
-	resp, err := doInferenceAttempt(owned.client(), req, firstEventTimeout, g.attemptTimeout)
+	resp, err := doInferenceAttempt(owned.client(), req, firstEventTimeout, attemptTimeout)
 	if err != nil {
 		if ctx.Err() == nil && !diagnostic {
 			g.warp.Fail(lease, warpFailReason(err))
@@ -255,6 +259,18 @@ const (
 	// maxFilePartAttempts is the attempt budget granted to a request that still
 	// carries a PDF, so the rotations above have room to run.
 	maxFilePartAttempts = 24
+	// filePartAttemptTimeout is the per-attempt deadline for a request that
+	// still carries a PDF. A node that accepts the file has to ingest and
+	// render every page before it releases response headers. The 2026-12-12
+	// session "Membaca file PDF" showed this twice: a 158-page PDF died as
+	// `attempt_timeout_headers` at the global 20s bound
+	// (performance.attempt_timeout_seconds) — that bound was killing nodes that
+	// were still rendering, not nodes that had rejected the file — and a 3.6 MB
+	// 10-slide deck only succeeded because the accepting node was allowed ~90s
+	// to render it. File requests get a longer floor so a slow accepting node
+	// finishes within the 300s request budget; a plain turn keeps the configured
+	// attempt timeout.
+	filePartAttemptTimeout = 120 * time.Second
 )
 
 // doWarpAnonymousUpstream is the anonymous lane with WARP as its only egress.
@@ -291,10 +307,27 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 	// A PDF request only renders on a node that accepts file parts, and the
 	// identity rotations below are what reach one. Give it enough attempts for
 	// those draws; a plain turn keeps the configured budget.
-	if pdfPartCount(bodies) > 0 && limit < maxFilePartAttempts {
+	hasFilePart := pdfPartCount(bodies) > 0
+	if hasFilePart && limit < maxFilePartAttempts {
 		limit = maxFilePartAttempts
 	}
 	firstEventTimeout := time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds) * time.Second
+	// A file request renders on the node before it answers, so each attempt
+	// gets the longer filePartAttemptTimeout floor; a plain turn keeps the
+	// configured attempt timeout.
+	attemptTimeout := g.attemptTimeout
+	if hasFilePart && attemptTimeout < filePartAttemptTimeout {
+		attemptTimeout = filePartAttemptTimeout
+	}
+	// A file request's failure is dominated by which upstream *node* the exit
+	// draws, and most nodes reject file parts. Hunting them one at a time cost
+	// the 2026-12-12 deck request ~120s of upload-and-reject before a node
+	// accepted. Race a few identities in parallel instead: the first accepting
+	// node wins and the rest are cancelled, so the hunt overlaps instead of
+	// serialising. Non-file turns keep the sequential path below.
+	if hasFilePart && !isTitle {
+		return g.doWarpFileRace(ctx, route, upstreams[0], prepared[0], renames[0], protocol, ids, attemptOffset, firstEventTimeout, attemptTimeout, limit)
+	}
 	var lastResponse *http.Response
 	defer func() {
 		if lastResponse != nil && lastResponse != response {
@@ -340,7 +373,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			}
 			setRequestCredential(ctx, config.TierZen, "anonymous", "anonymous", true, nil)
 			started := time.Now()
-			resp, egress, err := g.doWARPAttemptReporting(ctx, req, baseURL, route.ID, firstEventTimeout, identityRotated)
+			resp, egress, err := g.doWARPAttemptReporting(ctx, req, baseURL, route.ID, firstEventTimeout, attemptTimeout, identityRotated)
 			duration := time.Since(started)
 			lastResponse = replaceRetryResponse(lastResponse, resp)
 			if ctx.Err() != nil {
@@ -461,7 +494,231 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 	return nil, lastErr, attempts
 }
 
+// cancelOnClose releases a per-attempt cancel func when the winning response
+// body is finally closed, so a raced attempt's context does not outlive its
+// response but also is not cancelled while the stream is still being read.
+type cancelOnClose struct {
+	io.ReadCloser
+	once   sync.Once
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.once.Do(c.cancel)
+	return err
+}
+
+// doWarpFileRace is the file-part variant of the anonymous WARP lane. The same
+// PDF body is accepted by some upstream nodes and rejected with
+// "file content parts are not supported here" by others, and the accepting node
+// is a draw of the identity the exit lands on. Sequentially hunting it is slow
+// (the 2026-12-12 3.6 MB deck spent ~120s on rejected uploads before a node
+// accepted), so this fires `filePartRaceWidth` fresh identities at once and
+// keeps the first 2xx, cancelling the rest. Attempts keep the longer
+// filePartAttemptTimeout so a slow but accepting node is not cut off while it
+// renders the pages.
+func (g *Gateway) doWarpFileRace(ctx context.Context, route models.Route, baseURL string, body []byte, rename *wire.ToolRenames, protocol wire.Protocol, baseIDs identity.RequestIDs, attemptOffset int, firstEventTimeout, attemptTimeout time.Duration, limit int) (response *http.Response, resultErr error, resultAttempts int) {
+	const raceWidth = 3
+	attempts := 0
+	var lastResponse *http.Response
+	var lastErr error
+	blocked, halted := false, false
+	defer func() {
+		if lastResponse != nil && lastResponse != response {
+			httpx.DrainAndClose(lastResponse.Body)
+		}
+	}()
+	for attempts < limit {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		k := raceWidth
+		if rem := limit - attempts; rem < k {
+			k = rem
+		}
+		// Every raced attempt uses the same upstream gate and tool renames, so
+		// apply the shape once here. setRequestShape and setRequestCredential
+		// write shared telemetry, which must not happen from the goroutines.
+		setRequestShape(ctx, false, rename)
+		setRequestCredential(ctx, config.TierZen, "anonymous", "anonymous", true, nil)
+		if meta := telemetry.MetaFromContext(ctx); meta != nil {
+			meta.Attempts = attemptOffset + attempts + k
+			meta.Tier = string(config.TierZen)
+		}
+
+		ctxs := make([]context.Context, k)
+		cancels := make([]context.CancelFunc, k)
+		for i := 0; i < k; i++ {
+			ctxs[i], cancels[i] = context.WithCancel(ctx)
+		}
+
+		type fileAttempt struct {
+			slot      int
+			attemptNo int
+			ids       identity.RequestIDs
+			resp      *http.Response
+			err       error
+			egress    string
+			duration  time.Duration
+		}
+		ch := make(chan fileAttempt, k)
+		var wg sync.WaitGroup
+		for i := 0; i < k; i++ {
+			attempts++
+			slot, no := i, attempts
+			id := baseIDs
+			// A fresh identity per raced attempt draws a distinct node: the
+			// rejection is a property of the node an identity maps to.
+			id.Session = identity.CanonicalSessionID(identity.RandomID("file", 16))
+			id.ChildSession = id.Session
+			// Strip request telemetry from the raced context so the concurrent
+			// setWarpEgress writes cannot race; the round records every attempt
+			// on the main goroutine instead (see recordUpstreamAttempt below).
+			gctx := telemetry.WithRequestMeta(ctxs[i], nil)
+			wg.Add(1)
+			go func(slot, no int, id identity.RequestIDs, gctx context.Context) {
+				defer wg.Done()
+				req, err := upstreamRequest(gctx, baseURL, protocol, body, id, anonymousZenKey)
+				if err != nil {
+					ch <- fileAttempt{slot: slot, attemptNo: no, ids: id, err: err}
+					return
+				}
+				started := time.Now()
+				resp, egress, err := g.doWARPAttemptReporting(gctx, req, baseURL, route.ID, firstEventTimeout, attemptTimeout, true)
+				ch <- fileAttempt{slot: slot, attemptNo: no, ids: id, resp: resp, err: err, egress: egress, duration: time.Since(started)}
+			}(slot, no, id, gctx)
+		}
+
+		collected := make([]fileAttempt, 0, k)
+		winnerSlot := -1
+		for j := 0; j < k; j++ {
+			r := <-ch
+			collected = append(collected, r)
+			if winnerSlot < 0 && r.err == nil && upstreamStatus(r.resp)/100 == 2 {
+				winnerSlot = r.slot
+				// Cancel the losing attempts right away so a slow reject or
+				// render does not hold the round open. The winner's own cancel
+				// is deferred to its body close.
+				for idx, cancel := range cancels {
+					if idx != winnerSlot {
+						cancel()
+					}
+				}
+			}
+		}
+		wg.Wait()
+
+		for _, r := range collected {
+			// A losing attempt cancelled because another identity won is not a
+			// real model failure; keep it out of the availability stats.
+			if r.err != nil && errors.Is(r.err, context.Canceled) {
+				continue
+			}
+			g.recordUpstreamAttempt(ctx, route, r.ids, attemptOffset+r.attemptNo, "anonymous", "anonymous", true, warpProxy(r.egress), r.resp, r.err, r.duration)
+		}
+
+		if winnerSlot >= 0 {
+			var winner fileAttempt
+			for _, r := range collected {
+				if r.slot == winnerSlot {
+					winner = r
+					break
+				}
+			}
+			g.anonymous.NoteSuccess()
+			for _, r := range collected {
+				if r.resp != nil && r.resp != winner.resp {
+					httpx.DrainAndClose(r.resp.Body)
+				}
+			}
+			if lastResponse != nil {
+				httpx.DrainAndClose(lastResponse.Body)
+				lastResponse = nil
+			}
+			if winner.resp != nil && winner.resp.Body != nil {
+				winner.resp.Body = &cancelOnClose{ReadCloser: winner.resp.Body, cancel: cancels[winnerSlot]}
+			} else {
+				cancels[winnerSlot]()
+			}
+			g.logger.Debug("anonymous WARP file race accepted", "component", "upstream", "event", "anonymous_file_race_succeeded", "request_id", baseIDs.Request, "attempt", attempts, "race_width", k, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "proxy", winner.egress, "status", upstreamStatus(winner.resp), "duration_ms", winner.duration.Milliseconds())
+			return winner.resp, nil, attempts
+		}
+
+		// No winner this round: keep one representative failure to return
+		// honestly if every round fails, drain the rest.
+		var rep *http.Response
+		roundTransportOnly := true
+		for _, r := range collected {
+			if r.resp != nil {
+				roundTransportOnly = false
+				if rep == nil {
+					rep = r.resp
+				}
+				if peekNetworkAbuseBlock(r.resp) {
+					blocked = true
+				}
+				if isDeterministicClientResponse(upstreamStatus(r.resp), peekResponseBody(r.resp)) {
+					halted = true
+				}
+			} else if r.err != nil && !errors.Is(r.err, errWARPUnavailable) {
+				roundTransportOnly = false
+			}
+			if r.err != nil {
+				lastErr = r.err
+			}
+		}
+		for _, r := range collected {
+			if r.resp != nil && r.resp != rep {
+				httpx.DrainAndClose(r.resp.Body)
+			}
+		}
+		for _, cancel := range cancels {
+			cancel()
+		}
+		if rep != nil {
+			if lastResponse != nil && lastResponse != rep {
+				httpx.DrainAndClose(lastResponse.Body)
+			}
+			lastResponse = rep
+		}
+		if halted || ctx.Err() != nil {
+			break
+		}
+		if roundTransportOnly {
+			if lastErr == nil {
+				lastErr = errWARPUnavailable
+			}
+			break
+		}
+	}
+
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err(), attempts
+	}
+	if halted {
+		return lastResponse, errDeterministicClientRejection, attempts
+	}
+	if lastResponse != nil {
+		if blocked {
+			return lastResponse, errFreeTierIPBlocked, attempts
+		}
+		return lastResponse, nil, attempts
+	}
+	if blocked {
+		return nil, errFreeTierIPBlocked, attempts
+	}
+	if lastErr == nil {
+		lastErr = errWARPUnavailable
+	}
+	return nil, lastErr, attempts
+}
+
 // observeKeyResultWARP is observeKeyResult for a keyed attempt that left
+
 // through WARP: the key still cools on an upstream rejection, but failures of
 // the tunnel itself (no exit, dial or first-event failure) are not the key's
 // fault and must not cool it.
